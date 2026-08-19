@@ -14,6 +14,15 @@ The data argument is the directory containing `data1/` and `data2/`:
 python3 run_experiment.py --data-root /path/to/data
 ```
 
+The recommended v2 run adds generic cross-side/window features and chooses
+the PCA dimension by an inner stratified validation performed separately
+inside each outer training fold:
+
+```bash
+python3 run_experiment_v2.py --data-root /path/to/data \
+  --output-dir outputs/v2
+```
+
 The actual experiment used a fixed seed and up to five stratified folds. The
 default run writes:
 
@@ -48,6 +57,13 @@ predicted. Reference centroids are the three training-class means in PCA
 space; K-Means uses them as `init`, `n_init=1`. The cluster mapping is a
 training-only Hungarian assignment. The result is an OOF prediction for every
 case exactly once.
+
+Version 2 preserves this outer OOF contract. Its richer relative and
+front-versus-back window features are label-free; its PCA-dimension selection,
+preprocessing, state centers, K-Means fit, and mapping all remain confined to
+the outer training fold. The retained full-data OOF result improved from v1
+Accuracy/Macro-F1 `0.526316/0.323655` to `0.536184/0.337980`. Both result sets
+are retained under `outputs/v1/` and `outputs/v2/`.
 
 This is a current-dataset baseline implementation, not a reproduction of the
 paper's original data, labels, deployment service, or reported accuracy.

@@ -1,0 +1,21 @@
+PCA + initialized K-Means scores
+Accuracy: 0.536184
+Macro Precision: 0.371179
+Macro Recall: 0.358744
+Macro F1: 0.337980
+
+              precision    recall  f1-score   support
+
+      remote   0.473684  0.189873  0.271084       237
+       local   0.589852  0.806358  0.681319       346
+       fiber   0.050000  0.080000  0.061538        25
+
+    accuracy                       0.536184       608
+   macro avg   0.371179  0.358744  0.337980       608
+weighted avg   0.522372  0.536184  0.495924       608
+
+Confusion Matrix (rows=true, columns=predicted; order=remote,local,fiber):
+              remote  local  fiber
+      remote      45     175      17
+       local      46     279      21
+       fiber       4      19       2
