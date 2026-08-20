@@ -20,7 +20,7 @@ def main() -> int:
     if frame["case_id"].duplicated().any():
         raise ValueError("duplicate case_id")
     if set(frame["diagnosis_root_cause"]) - set(LABELS) or set(frame["true_label"]) - set(LABELS):
-        raise ValueError("labels must be remote/local/fiber")
+        raise ValueError("labels must be l1/l2/fiber")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(score_frame(frame), encoding="utf-8")
     print(args.output)

@@ -28,7 +28,7 @@ from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
 
-LABELS = ("remote", "local", "fiber")
+LABELS = ("l1", "l2", "fiber")
 SIDES = ("l1", "l2", "l3", "l4")
 SERIES = (
     "bias", "rxpower", "txpower", "media_snr", "host_snr", "serdes_snr",
@@ -159,19 +159,29 @@ def load_cases(data_root: Path) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     seen: set[str] = set()
     for root in roots:
-        for label in LABELS:
-            directory = root / label
-            if not directory.is_dir():
-                continue
-            for path in sorted(directory.glob("*.json")):
-                case_id = path.stem
-                if case_id in seen:
-                    raise ValueError(f"duplicate case_id: {case_id}")
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError(f"case is not an object: {path}")
-                seen.add(case_id)
-                cases.append({"case_id": case_id, "true_label": label, "data": data})
+        for path in sorted(root.glob("*/*.json")):
+            case_id = path.stem
+            if case_id in seen:
+                raise ValueError(f"duplicate case_id: {case_id}")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"case is not an object: {path}")
+            source_label = data.get("label")
+            if source_label == "fiber":
+                true_label = "fiber"
+            else:
+                endpoint_map = data.get("link_side_ip_interface_map")
+                endpoint = endpoint_map.get(source_label) if isinstance(endpoint_map, dict) else None
+                endpoint_text = str(endpoint).upper()
+                if "400G" in endpoint_text:
+                    true_label = "l1"
+                elif "200G" in endpoint_text:
+                    true_label = "l2"
+                else:
+                    raise ValueError(f"JSON label cannot be mapped to 400G/200G for {case_id}")
+            observable = {key: value for key, value in data.items() if key != "label"}
+            seen.add(case_id)
+            cases.append({"case_id": case_id, "true_label": true_label, "data": observable})
     cases.sort(key=lambda item: item["case_id"])
     if not cases:
         raise ValueError(f"no labelled JSON cases found below {data_root}")
@@ -277,8 +287,8 @@ def score_frame(frame: pd.DataFrame) -> str:
         "",
         report.rstrip(),
         "",
-        "Confusion Matrix (rows=true, columns=predicted; order=remote,local,fiber):",
-        "              remote  local  fiber",
+        "Confusion Matrix (rows=true, columns=predicted; order=l1,l2,fiber):",
+        "                  l1      l2   fiber",
     ]
     lines.extend(f"{label:>12}  " + "  ".join(f"{int(value):>6}" for value in row) for label, row in zip(LABELS, cm))
     return "\n".join(lines) + "\n"

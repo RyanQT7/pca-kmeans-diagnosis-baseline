@@ -1,69 +1,48 @@
-# PCA-KMeans Diagnosis Baseline
+# PCA + Initialized K-Means Diagnosis Baseline
 
-This is a case-level `PCA -> known-state initialized K-Means` baseline for the
-three diagnoses `remote`, `local`, and `fiber`. It adapts the core idea of
-the optical-network soft-failure localization method to the supplied JSON
-cases. Each JSON file is one sample; timestamps/lanes inside one case are
-summarized and are never split across train and test.
+This project implements case-level feature extraction followed by scaling,
+PCA, known-state initialized K-Means, and cluster-to-label matching. The
+official classes are `l1` (400G fault), `l2` (200G fault), and `fiber`.
+
+Each JSON is one sample. Numeric telemetry inside a case is summarized with a
+fixed feature schema; timestamps and lanes are never split into independent
+samples.
 
 ## Run
 
-The data argument is the directory containing `data1/` and `data2/`:
+Install `requirements.txt`, then run against a directory containing `data1/`
+and `data2/`:
 
 ```bash
-python3 run_experiment.py --data-root /path/to/data
+python3 run_experiment.py \
+  --data-root /path/to/data \
+  --output-dir /path/to/results/pca-kmeans/correct_labels
 ```
 
-The recommended v2 run adds generic cross-side/window features and chooses
-the PCA dimension by an inner stratified validation performed separately
-inside each outer training fold:
+The run generates `pca_kmeans_results.csv`, `scores.txt`, and fold metadata.
+Re-score a result with:
 
 ```bash
-python3 run_experiment_v2.py --data-root /path/to/data \
-  --output-dir outputs/v2
+python3 score.py --predictions /path/to/pca_kmeans_results.csv \
+  --output /path/to/scores.txt
 ```
 
-The actual experiment used a fixed seed and up to five stratified folds. The
-default run writes:
+## Method and leakage controls
 
-* `outputs/pca_kmeans_results.csv`
-* `outputs/scores.txt`
-* `outputs/experiment_metadata.json`
+The JSON `label` is the sole ground-truth source. A non-fiber endpoint label is
+converted to the official `l1` or `l2` class from that endpoint's explicit
+`400G`/`200G` value in `link_side_ip_interface_map`. The label field is removed
+before feature extraction and is never a feature.
 
-Re-score an existing CSV with:
+The experiment produces one out-of-fold prediction per case using up to five
+stratified folds. In every fold, missing-value handling, scaling, PCA, the
+three class-reference centers, initialized K-Means, and cluster-to-label
+matching are fit on training cases only. Test cases are transformed and
+predicted only; test labels never participate in fitting or mapping. K-Means
+uses the three training-class means in PCA space as initialization with
+`n_init=1`, and its cluster mapping is derived from training assignments only.
 
-```bash
-python3 score.py --predictions outputs/pca_kmeans_results.csv \
-  --output outputs/scores.txt
-```
-
-Install the numerical dependencies from `requirements.txt` in an environment
-that has access to the supplied data. No model weights are required.
-
-## Implementation and leakage controls
-
-`src/pca_kmeans_baseline.py` extracts a fixed-length case vector from numeric
-telemetry: robust summary statistics, temporal slope/delta, lane-side values,
-link directions, and numeric encodings of status fields. The explicit JSON
-`label`, directory name, case id, and other answer-bearing metadata are not
-features. Missing values are represented as NaN and handled by a
-training-fold median imputer with missingness indicators, followed by
-training-fold standardization.
-
-For every stratified fold, the imputer, scaler, PCA, three training-state
-reference centroids, initialized K-Means, and cluster-to-label assignment are
-fit using the training cases only. The test cases are only transformed and
-predicted. Reference centroids are the three training-class means in PCA
-space; K-Means uses them as `init`, `n_init=1`. The cluster mapping is a
-training-only Hungarian assignment. The result is an OOF prediction for every
-case exactly once.
-
-Version 2 preserves this outer OOF contract. Its richer relative and
-front-versus-back window features are label-free; its PCA-dimension selection,
-preprocessing, state centers, K-Means fit, and mapping all remain confined to
-the outer training fold. The retained full-data OOF result improved from v1
-Accuracy/Macro-F1 `0.526316/0.323655` to `0.536184/0.337980`. Both result sets
-are retained under `outputs/v1/` and `outputs/v2/`.
-
-This is a current-dataset baseline implementation, not a reproduction of the
-paper's original data, labels, deployment service, or reported accuracy.
+This is an adaptation of the paper's core PCA/MLaaS localization idea, not a
+reproduction of its original data or claimed accuracy. Generated data,
+predictions, scores, metadata, logs, caches, and model weights are intentionally
+ignored and are not committed.
