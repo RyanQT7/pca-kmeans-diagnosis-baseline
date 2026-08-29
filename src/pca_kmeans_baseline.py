@@ -225,6 +225,116 @@ def run_oof(cases: list[dict[str, Any]], seed: int, requested_splits: int, pca_c
     return ordered, {"n_cases": len(cases), "seed": seed, "cohorts": cohort_metadata}
 
 
+def _time_cohort(
+    cases: list[dict[str, Any]],
+    train_indices: list[int],
+    test_indices: list[int],
+    endpoints: tuple[str, ...],
+    seed: int,
+    pca_components: int,
+) -> tuple[dict[int, str], dict[str, Any]]:
+    """Fit one native-endpoint cohort on the pre-cutoff cases only."""
+    labels = (*endpoints, "fiber")
+    if not train_indices:
+        raise ValueError(f"no training cases for test cohort {endpoints}")
+    if not test_indices:
+        return {}, {"endpoints": list(endpoints), "candidate_labels": list(labels), "test_cases": 0}
+
+    def matrix_for(indices: list[int]) -> tuple[np.ndarray, list[str]]:
+        matrix: list[np.ndarray] = []
+        feature_names: list[str] | None = None
+        for index in indices:
+            vector, names = extract_features(cases[index]["data"], endpoints)
+            if feature_names is None:
+                feature_names = names
+            elif names != feature_names:
+                raise AssertionError("feature schema changed inside endpoint cohort")
+            matrix.append(vector)
+        return np.vstack(matrix), feature_names or []
+
+    train_x, feature_names = matrix_for(train_indices)
+    test_x, test_feature_names = matrix_for(test_indices)
+    if feature_names != test_feature_names:
+        raise AssertionError("train/test feature schema changed inside endpoint cohort")
+    train_y = np.asarray([cases[index]["true_label"] for index in train_indices], dtype=object)
+    train_counts = {label: int(np.sum(train_y == label)) for label in labels}
+    missing = [label for label, count in train_counts.items() if count == 0]
+    if missing:
+        raise ValueError(f"training split lacks reference class(es) {missing} for {endpoints}: {train_counts}")
+
+    imputer = SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)
+    scaler = StandardScaler()
+    train_scaled = scaler.fit_transform(imputer.fit_transform(train_x))
+    test_scaled = scaler.transform(imputer.transform(test_x))
+    components = min(pca_components, train_scaled.shape[0] - 1, train_scaled.shape[1])
+    if components < 1:
+        raise ValueError(f"training cohort too small for PCA: {endpoints}")
+    pca = PCA(n_components=components, svd_solver="full", random_state=seed)
+    train_z = pca.fit_transform(train_scaled)
+    test_z = pca.transform(test_scaled)
+    centers = np.vstack([np.mean(train_z[train_y == label], axis=0) for label in labels])
+    mapping, model = _fit_mapping(train_z, train_y, labels, centers, seed)
+    predictions = [mapping[int(cluster)] for cluster in model.predict(test_z)]
+    if any(prediction not in labels for prediction in predictions):
+        raise AssertionError("invalid time-split prediction")
+    metadata = {
+        "endpoints": list(endpoints),
+        "candidate_labels": list(labels),
+        "train_cases": len(train_indices),
+        "test_cases": len(test_indices),
+        "feature_count": len(feature_names),
+        "pca_components": int(components),
+        "train_reference_counts": train_counts,
+        "cluster_to_label": {str(key): value for key, value in sorted(mapping.items())},
+    }
+    return dict(zip(test_indices, predictions)), metadata
+
+
+def run_time_split(
+    cases: list[dict[str, Any]],
+    train_case_ids: set[str],
+    test_case_ids: set[str],
+    seed: int,
+    pca_components: int,
+) -> tuple[dict[int, str], dict[str, Any]]:
+    """Train once on the pre-cutoff set and predict the post-cutoff set."""
+    all_case_ids = {case["case_id"] for case in cases}
+    if train_case_ids & test_case_ids:
+        raise ValueError("time split train/test IDs overlap")
+    if train_case_ids | test_case_ids != all_case_ids:
+        raise ValueError("time split does not cover exactly the loaded cases")
+    train_indices = [index for index, case in enumerate(cases) if case["case_id"] in train_case_ids]
+    test_indices = [index for index, case in enumerate(cases) if case["case_id"] in test_case_ids]
+    train_cohorts: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    test_cohorts: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    for index in train_indices:
+        train_cohorts[cases[index]["endpoints"]].append(index)
+    for index in test_indices:
+        test_cohorts[cases[index]["endpoints"]].append(index)
+
+    predictions: dict[int, str] = {}
+    cohort_metadata: list[dict[str, Any]] = []
+    for endpoints, cohort_test_indices in sorted(test_cohorts.items()):
+        current, metadata = _time_cohort(
+            cases, train_cohorts.get(endpoints, []), cohort_test_indices,
+            endpoints, seed, pca_components,
+        )
+        predictions.update(current)
+        cohort_metadata.append(metadata)
+    if len(predictions) != len(test_indices):
+        raise AssertionError("not every time-split test case received one prediction")
+    for index, prediction in predictions.items():
+        if prediction not in {*cases[index]["endpoints"], "fiber"}:
+            raise AssertionError("prediction outside case-native candidates")
+    return predictions, {
+        "split": "alarm_time",
+        "train_cases": len(train_indices),
+        "test_cases": len(test_indices),
+        "seed": seed,
+        "cohorts": cohort_metadata,
+    }
+
+
 def _score_labels(frame: pd.DataFrame) -> list[str]:
     return sorted((set(frame["true_label"]) | set(frame["diagnosis_root_cause"])) - {"fiber"}) + ["fiber"]
 
@@ -254,19 +364,40 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=20260820)
     parser.add_argument("--n-splits", type=int, default=5)
     parser.add_argument("--pca-components", type=int, default=12)
+    parser.add_argument(
+        "--split-dir", type=Path,
+        help="Directory containing train_case_ids.json and test_case_ids.json for a fixed time split",
+    )
     args = parser.parse_args()
     cases = load_cases(args.data_root)
-    predictions, metadata = run_oof(cases, args.seed, args.n_splits, args.pca_components)
-    frame = pd.DataFrame({
-        "case_id": [case["case_id"] for case in cases],
-        "diagnosis_root_cause": predictions,
-        "true_label": [case["true_label"] for case in cases],
-    })
+    if args.split_dir:
+        train_case_ids = set(json.loads((args.split_dir / "train_case_ids.json").read_text(encoding="utf-8")))
+        test_case_ids = set(json.loads((args.split_dir / "test_case_ids.json").read_text(encoding="utf-8")))
+        predictions_by_index, metadata = run_time_split(
+            cases, train_case_ids, test_case_ids, args.seed, args.pca_components,
+        )
+        test_indices = [index for index, case in enumerate(cases) if case["case_id"] in test_case_ids]
+        # Test labels are read only here, after all test predictions are fixed.
+        frame = pd.DataFrame({
+            "case_id": [cases[index]["case_id"] for index in test_indices],
+            "diagnosis_root_cause": [predictions_by_index[index] for index in test_indices],
+            "true_label": [cases[index]["true_label"] for index in test_indices],
+        })
+        score_text = f"Train cases: {len(train_case_ids)}\nTest cases: {len(test_case_ids)}\n\n{score_frame(frame)}"
+    else:
+        predictions, metadata = run_oof(cases, args.seed, args.n_splits, args.pca_components)
+        frame = pd.DataFrame({
+            "case_id": [case["case_id"] for case in cases],
+            "diagnosis_root_cause": predictions,
+            "true_label": [case["true_label"] for case in cases],
+        })
+        score_text = score_frame(frame)
     if frame["case_id"].duplicated().any():
         raise AssertionError("duplicate final case_id")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(args.output_dir / "pca_kmeans_results.csv", index=False)
-    (args.output_dir / "scores.txt").write_text(score_frame(frame), encoding="utf-8")
+    results_name = "pca_kmeans_test_results.csv" if args.split_dir else "pca_kmeans_results.csv"
+    frame.to_csv(args.output_dir / results_name, index=False)
+    (args.output_dir / "scores.txt").write_text(score_text, encoding="utf-8")
     (args.output_dir / "experiment_metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print((args.output_dir / "scores.txt").read_text(encoding="utf-8"))
     return 0
